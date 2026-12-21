@@ -1,21 +1,18 @@
+import sys
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 import streamlit as st
 import pandas as pd
-import mysql.connector
-from mysql.connector import Error
 from datetime import date
+from db import run_query, run_insert, test_connection
 
-# -------------------------------------------------------
-# PAGE CONFIGURATION
-# -------------------------------------------------------
 st.set_page_config(
     page_title="Record Sale — Nate Data",
     page_icon="🛒",
     layout="wide"
 )
 
-# -------------------------------------------------------
-# STYLING
-# -------------------------------------------------------
 st.markdown("""
     <style>
     .main { background-color: #0F172A; color: #F1F5F9; }
@@ -36,85 +33,21 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # -------------------------------------------------------
-# DATABASE HELPERS
-# Same get_connection() and run_query() pattern as app_v2.py
-# Repeated here because each Streamlit page is independent
-# -------------------------------------------------------
-def get_connection():
-    try:
-        db = st.secrets["mysql"]
-        return mysql.connector.connect(
-            host                = db["host"],
-            port                = int(db["port"]),
-            user                = db["user"],
-            password            = db["password"],
-            database            = db["database"],
-            ssl_disabled        = False,
-            ssl_verify_cert     = False,
-            ssl_verify_identity = False
-        )
-    except Error as e:
-        st.error(f"Database connection failed: {e}")
-        return None
-
-
-def run_query(sql, params=None):
-    conn = get_connection()
-    if conn is None:
-        return pd.DataFrame()
-    try:
-        cursor = conn.cursor(dictionary=True)
-        cursor.execute(sql, params or ())
-        rows = cursor.fetchall()
-        return pd.DataFrame(rows)
-    except Error as e:
-        st.error(f"Query failed: {e}")
-        return pd.DataFrame()
-    finally:
-        if conn.is_connected():
-            cursor.close()
-            conn.close()
-
-
-def run_insert(sql, params):
-    """
-    Executes an INSERT statement and returns the new row ID.
-    Different from run_query() because INSERT does not return rows —
-    it returns the ID of the newly created record (lastrowid).
-    """
-    conn = get_connection()
-    if conn is None:
-        return None
-    try:
-        cursor = conn.cursor()
-        cursor.execute(sql, params)
-        conn.commit()
-        return cursor.lastrowid
-    except Error as e:
-        st.error(f"Insert failed: {e}")
-        conn.rollback()
-        return None
-    finally:
-        if conn.is_connected():
-            cursor.close()
-            conn.close()
-
-# -------------------------------------------------------
 # LOAD REFERENCE DATA
-# Products and users are loaded fresh each time the page opens
-# Workers need to see current products including new additions
+# PostgreSQL note: CONCAT with CASE WHEN replaces MySQL's IF()
 # -------------------------------------------------------
-@st.cache_data(ttl=300)
-def load_products_for_sale():
-    """Load all active products for the sale entry dropdowns."""
+@st.cache_data(ttl=300, show_spinner="Loading products…")
+def load_products_for_sale() -> pd.DataFrame:
     sql = """
         SELECT
             p.product_id,
-            CONCAT(p.product_name,
-                   IF(p.specification IS NOT NULL
-                      AND p.specification != 'N/A',
-                      CONCAT(' (', p.specification, ')'), '')
-            ) AS display_name,
+            p.product_name ||
+                CASE
+                    WHEN p.specification IS NOT NULL
+                     AND p.specification != 'N/A'
+                    THEN ' (' || p.specification || ')'
+                    ELSE ''
+                END AS display_name,
             c.category_name
         FROM products p
         JOIN categories c ON p.category_id = c.category_id
@@ -124,9 +57,8 @@ def load_products_for_sale():
     return run_query(sql)
 
 
-@st.cache_data(ttl=600)
-def load_users():
-    """Load all active workers."""
+@st.cache_data(ttl=600, show_spinner="Loading workers…")
+def load_users() -> pd.DataFrame:
     return run_query(
         "SELECT user_id, full_name, role FROM users WHERE is_active = 1"
     )
@@ -150,21 +82,13 @@ st.markdown("""
 
 st.divider()
 
-# -------------------------------------------------------
-# INITIALIZE SESSION STATE
-# Session state persists values between interactions
-# without losing data when the user clicks a button.
-# Think of it as a temporary memory for this page.
-# -------------------------------------------------------
 if 'sale_items' not in st.session_state:
     st.session_state.sale_items = []
-
 if 'sale_submitted' not in st.session_state:
     st.session_state.sale_submitted = False
 
 # -------------------------------------------------------
 # STEP 1 — SALE DETAILS
-# Who is selling, which shop, what date
 # -------------------------------------------------------
 st.subheader("Step 1 — Sale Details")
 
@@ -194,22 +118,17 @@ with col2:
 
 with col3:
     shop_options = {'Shop 1': 1, 'Shop 2': 2}
-    selected_shop_name = st.selectbox(
-        "Shop",
-        options=list(shop_options.keys())
-    )
+    selected_shop_name = st.selectbox("Shop", options=list(shop_options.keys()))
     selected_location_id = shop_options[selected_shop_name]
 
 st.divider()
 
 # -------------------------------------------------------
 # STEP 2 — ADD PRODUCTS TO THE SALE
-# Workers add one product at a time to the sale list
 # -------------------------------------------------------
 st.subheader("Step 2 — Add Products Sold")
 
 if not products_df.empty:
-    # Build a dictionary: display_name → product_id
     product_options = {
         row['display_name']: row['product_id']
         for _, row in products_df.iterrows()
@@ -219,36 +138,24 @@ if not products_df.empty:
 
     with add_col1:
         selected_product_name = st.selectbox(
-            "Product",
-            options=list(product_options.keys()),
-            key="product_select"
+            "Product", options=list(product_options.keys()), key="product_select"
         )
         selected_product_id = product_options[selected_product_name]
 
     with add_col2:
         qty_sold = st.number_input(
-            "Quantity Sold",
-            min_value=1,
-            max_value=9999,
-            value=1,
-            step=1,
-            key="qty_input"
+            "Quantity Sold", min_value=1, max_value=9999, value=1, step=1, key="qty_input"
         )
 
     with add_col3:
         selling_price = st.number_input(
-            "Selling Price (ETB)",
-            min_value=1.0,
-            max_value=999999.0,
-            value=100.0,
-            step=10.0,
-            key="price_input"
+            "Selling Price (ETB)", min_value=1.0, max_value=999999.0,
+            value=100.0, step=10.0, key="price_input"
         )
 
     with add_col4:
         st.markdown("<br>", unsafe_allow_html=True)
         if st.button("➕ Add Item", use_container_width=True):
-            # Add this product to the sale items list
             st.session_state.sale_items.append({
                 'product_id'       : selected_product_id,
                 'product_name'     : selected_product_name,
@@ -256,77 +163,60 @@ if not products_df.empty:
                 'selling_price_etb': selling_price,
                 'line_total'       : qty_sold * selling_price
             })
-
 else:
     st.error("No products found. Check database connection.")
 
 # -------------------------------------------------------
-# STEP 3 — REVIEW THE SALE BEFORE SUBMITTING
+# STEP 3 — REVIEW
 # -------------------------------------------------------
 if st.session_state.sale_items:
     st.divider()
     st.subheader("Step 3 — Review Sale Items")
 
     sale_df = pd.DataFrame(st.session_state.sale_items)
-
-    # Show the items table
     st.dataframe(
-        sale_df[['product_name', 'quantity_sold',
-                 'selling_price_etb', 'line_total']],
-        use_container_width=True,
-        hide_index=True
+        sale_df[['product_name', 'quantity_sold', 'selling_price_etb', 'line_total']],
+        use_container_width=True, hide_index=True
     )
 
-    # Show totals
     total_units   = int(sale_df['quantity_sold'].sum())
     total_revenue = float(sale_df['line_total'].sum())
 
-    metric1, metric2, metric3 = st.columns(3)
-    with metric1:
-        st.metric("Total Items", len(sale_df))
-    with metric2:
-        st.metric("Total Units", total_units)
-    with metric3:
-        st.metric("Total Revenue", f"{total_revenue:,.0f} ETB")
+    m1, m2, m3 = st.columns(3)
+    with m1: st.metric("Total Items",   len(sale_df))
+    with m2: st.metric("Total Units",   total_units)
+    with m3: st.metric("Total Revenue", f"{total_revenue:,.0f} ETB")
 
     st.divider()
-
-    # -------------------------------------------------------
-    # STEP 4 — SUBMIT OR CLEAR
-    # -------------------------------------------------------
     st.subheader("Step 4 — Submit or Clear")
 
     btn1, btn2 = st.columns(2)
 
     with btn1:
-        if st.button("✅ Submit Sale", use_container_width=True,
-                     type="primary"):
+        if st.button("✅ Submit Sale", use_container_width=True, type="primary"):
             if selected_user_id is None:
                 st.error("No worker selected.")
             else:
-                # Insert the sale header first
+                # PostgreSQL INSERT uses RETURNING to get the new ID
                 sale_id = run_insert(
-                    """INSERT INTO sales
-                       (location_id, user_id, sale_date, notes)
-                       VALUES (%s, %s, %s, %s)""",
+                    """INSERT INTO sales (location_id, user_id, sale_date, notes)
+                       VALUES (%s, %s, %s, %s)
+                       RETURNING sale_id""",
                     (selected_location_id, selected_user_id,
                      sale_date.strftime('%Y-%m-%d'),
                      'Daily sale entry via Nate Data app')
                 )
 
                 if sale_id:
-                    # Insert all sale items linked to the header
                     all_inserted = True
                     for item in st.session_state.sale_items:
                         result = run_insert(
                             """INSERT INTO sale_items
-                               (sale_id, product_id,
-                                quantity_sold, selling_price_etb)
-                               VALUES (%s, %s, %s, %s)""",
-                            (sale_id,
-                             item['product_id'],
-                             item['quantity_sold'],
-                             item['selling_price_etb'])
+                               (sale_id, product_id, quantity_sold, selling_price_etb)
+                               VALUES (%s, %s, %s, %s)
+                               RETURNING item_id""",
+                            (sale_id, item['product_id'],
+                             item['quantity_sold'], item['selling_price_etb'])
                         )
                         if result is None:
                             all_inserted = False
@@ -335,19 +225,14 @@ if st.session_state.sale_items:
                     if all_inserted:
                         st.session_state.sale_submitted = True
                         st.session_state.sale_items = []
-                        # Clear the cache so dashboard refreshes
                         st.cache_data.clear()
                         st.success(
-                            f"Sale recorded successfully! "
-                            f"Sale ID: {sale_id} | "
+                            f"Sale recorded! Sale ID: {sale_id} | "
                             f"Revenue: {total_revenue:,.0f} ETB"
                         )
                         st.balloons()
                     else:
-                        st.error(
-                            "Some items failed to save. "
-                            "Please check and try again."
-                        )
+                        st.error("Some items failed to save. Please try again.")
 
     with btn2:
         if st.button("🗑️ Clear All Items", use_container_width=True):
@@ -355,13 +240,10 @@ if st.session_state.sale_items:
             st.rerun()
 
 else:
-    st.info(
-        "No items added yet. "
-        "Use Step 2 above to add products to this sale."
-    )
+    st.info("No items added yet. Use Step 2 above to add products to this sale.")
 
 # -------------------------------------------------------
-# SIDEBAR INFO
+# SIDEBAR
 # -------------------------------------------------------
 with st.sidebar:
     st.markdown("### 🛒 Record Sale")
@@ -383,3 +265,9 @@ with st.sidebar:
         </p>
         </div>
     """, unsafe_allow_html=True)
+    st.divider()
+    st.markdown("### 🗄️ Database")
+    if test_connection():
+        st.success("● Connected to Neon")
+    else:
+        st.error("● Database unreachable")

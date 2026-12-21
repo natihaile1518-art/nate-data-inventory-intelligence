@@ -1,6 +1,5 @@
 """
 db.py — Shared database connection module (PostgreSQL / Neon)
-Connects using a full connection URL string for maximum compatibility.
 """
 
 import os
@@ -11,28 +10,46 @@ import pandas as pd
 
 
 def _get_url() -> str:
-    """
-    Returns a PostgreSQL connection URL.
-    Tries st.secrets["postgresql"] first, then DATABASE_URL env var.
-    """
+    # Option 1: full URL stored directly in secrets
     try:
-        db = st.secrets["postgresql"]
+        url = st.secrets["DATABASE_URL"]
+        if url:
+            return str(url)
+    except Exception:
+        pass
+
+    # Option 2: full URL under postgresql section
+    try:
+        url = st.secrets["postgresql"]["DATABASE_URL"]
+        if url:
+            return str(url)
+    except Exception:
+        pass
+
+    # Option 3: individual fields under postgresql section
+    try:
+        db       = st.secrets["postgresql"]
         host     = str(db["host"])
         port     = str(db.get("port", 5432))
         user     = str(db["user"])
         password = str(db["password"])
         dbname   = str(db["dbname"])
-        return f"postgresql://{user}:{password}@{host}:{port}/{dbname}?sslmode=require&connect_timeout=30"
+        return (
+            f"postgresql://{user}:{password}@{host}:{port}/{dbname}"
+            f"?sslmode=require&connect_timeout=30"
+        )
     except Exception:
         pass
 
+    # Option 4: environment variable
     url = os.environ.get("DATABASE_URL", "").strip()
     if url:
         return url
 
     raise RuntimeError(
-        "Database credentials not found. "
-        "Add [postgresql] section to Streamlit App Settings → Secrets."
+        "No database credentials found. "
+        "Add [postgresql] with host/user/password/dbname "
+        "to App Settings → Secrets on Streamlit Cloud."
     )
 
 

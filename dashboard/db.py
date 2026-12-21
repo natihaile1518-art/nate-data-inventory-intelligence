@@ -11,32 +11,67 @@ import psycopg.rows
 import pandas as pd
 
 
-def _get_db_config() -> dict:
-    def _read(secret_key: str, env_key: str) -> str:
-        try:
-            val = st.secrets["postgresql"][secret_key]
-            if val:
-                return str(val)
-        except (KeyError, FileNotFoundError):
-            pass
-        val = os.environ.get(env_key, "").strip()
-        if val:
-            return val
-        raise RuntimeError(
-            f"Missing credential '{secret_key}'. "
-            f"Add it under [postgresql] in .streamlit/secrets.toml "
-            f"or set the environment variable '{env_key}'."
-        )
+def _get_connection_string() -> str:
+    """
+    Build connection string. Tries three sources in order:
+    1. st.secrets["postgresql"]["url"] — a full connection string
+    2. st.secrets["postgresql"] individual fields
+    3. Environment variable DATABASE_URL
+    """
+    # Try full connection string first
+    try:
+        url = st.secrets["postgresql"]["url"]
+        if url:
+            return str(url)
+    except (KeyError, FileNotFoundError, AttributeError):
+        pass
 
-    return {
-        "host":            _read("host",     "PG_HOST"),
-        "port":            int(_read("port", "PG_PORT")),
-        "user":            _read("user",     "PG_USER"),
-        "password":        _read("password", "PG_PASSWORD"),
-        "dbname":          _read("dbname",   "PG_DBNAME"),
-        "sslmode":         "require",
-        "connect_timeout": 30,
-    }
+    # Try environment variable
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if url:
+        return url
+
+    # Try individual fields
+    try:
+        db   = st.secrets["postgresql"]
+        host = str(db["host"])
+        port = str(db.get("port", 5432))
+        user = str(db["user"])
+        pwd  = str(db["password"])
+        name = str(db["dbname"])
+        return f"postgresql://{user}:{pwd}@{host}:{port}/{name}?sslmode=require"
+    except (KeyError, FileNotFoundError, AttributeError):
+        pass
+
+    raise RuntimeError(
+        "Database credentials not found. "
+        "Add [postgresql] with host/user/password/dbname to Streamlit Secrets."
+    )
+
+
+def _get_db_config() -> dict:
+    try:
+        db = st.secrets["postgresql"]
+        return {
+            "host":            str(db["host"]),
+            "port":            int(db.get("port", 5432)),
+            "user":            str(db["user"]),
+            "password":        str(db["password"]),
+            "dbname":          str(db["dbname"]),
+            "sslmode":         "require",
+            "connect_timeout": 30,
+        }
+    except (KeyError, FileNotFoundError, AttributeError):
+        pass
+
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if url:
+        return {"conninfo": url}
+
+    raise RuntimeError(
+        "Database credentials not found. "
+        "Add [postgresql] with host/user/password/dbname to Streamlit Secrets."
+    )
 
 
 def get_connection():

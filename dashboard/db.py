@@ -1,7 +1,6 @@
 """
 db.py — Shared database connection module (PostgreSQL / Neon)
-Uses psycopg version 3 (import name: psycopg) which has pre-built
-wheels for Python 3.14 and works on Streamlit Community Cloud.
+Connects using a full connection URL string for maximum compatibility.
 """
 
 import os
@@ -11,76 +10,39 @@ import psycopg.rows
 import pandas as pd
 
 
-def _get_connection_string() -> str:
+def _get_url() -> str:
     """
-    Build connection string. Tries three sources in order:
-    1. st.secrets["postgresql"]["url"] — a full connection string
-    2. st.secrets["postgresql"] individual fields
-    3. Environment variable DATABASE_URL
+    Returns a PostgreSQL connection URL.
+    Tries st.secrets["postgresql"] first, then DATABASE_URL env var.
     """
-    # Try full connection string first
     try:
-        url = st.secrets["postgresql"]["url"]
-        if url:
-            return str(url)
-    except (KeyError, FileNotFoundError, AttributeError):
+        db = st.secrets["postgresql"]
+        host     = str(db["host"])
+        port     = str(db.get("port", 5432))
+        user     = str(db["user"])
+        password = str(db["password"])
+        dbname   = str(db["dbname"])
+        return f"postgresql://{user}:{password}@{host}:{port}/{dbname}?sslmode=require&connect_timeout=30"
+    except Exception:
         pass
 
-    # Try environment variable
     url = os.environ.get("DATABASE_URL", "").strip()
     if url:
         return url
 
-    # Try individual fields
-    try:
-        db   = st.secrets["postgresql"]
-        host = str(db["host"])
-        port = str(db.get("port", 5432))
-        user = str(db["user"])
-        pwd  = str(db["password"])
-        name = str(db["dbname"])
-        return f"postgresql://{user}:{pwd}@{host}:{port}/{name}?sslmode=require"
-    except (KeyError, FileNotFoundError, AttributeError):
-        pass
-
     raise RuntimeError(
         "Database credentials not found. "
-        "Add [postgresql] with host/user/password/dbname to Streamlit Secrets."
-    )
-
-
-def _get_db_config() -> dict:
-    try:
-        db = st.secrets["postgresql"]
-        return {
-            "host":            str(db["host"]),
-            "port":            int(db.get("port", 5432)),
-            "user":            str(db["user"]),
-            "password":        str(db["password"]),
-            "dbname":          str(db["dbname"]),
-            "sslmode":         "require",
-            "connect_timeout": 30,
-        }
-    except (KeyError, FileNotFoundError, AttributeError):
-        pass
-
-    url = os.environ.get("DATABASE_URL", "").strip()
-    if url:
-        return {"conninfo": url}
-
-    raise RuntimeError(
-        "Database credentials not found. "
-        "Add [postgresql] with host/user/password/dbname to Streamlit Secrets."
+        "Add [postgresql] section to Streamlit App Settings → Secrets."
     )
 
 
 def get_connection():
     try:
-        config = _get_db_config()
-        conn   = psycopg.connect(**config)
+        url  = _get_url()
+        conn = psycopg.connect(url)
         return conn
     except RuntimeError as e:
-        st.error(f"⚙️ Configuration error: {e}")
+        st.error(f"⚙️ {e}")
         return None
     except Exception as e:
         st.error(f"Database connection failed: {e}")
@@ -100,8 +62,10 @@ def run_query(sql: str, params: tuple = None) -> pd.DataFrame:
         st.error(f"Query failed: {e}")
         return pd.DataFrame()
     finally:
-        if not conn.closed:
+        try:
             conn.close()
+        except Exception:
+            pass
 
 
 def run_insert(sql: str, params: tuple):
@@ -122,8 +86,10 @@ def run_insert(sql: str, params: tuple):
             pass
         return None
     finally:
-        if not conn.closed:
+        try:
             conn.close()
+        except Exception:
+            pass
 
 
 def run_update(sql: str, params: tuple) -> bool:
@@ -143,16 +109,17 @@ def run_update(sql: str, params: tuple) -> bool:
             pass
         return False
     finally:
-        if not conn.closed:
+        try:
             conn.close()
+        except Exception:
+            pass
 
 
 def test_connection() -> bool:
     try:
-        config = _get_db_config()
-        conn   = psycopg.connect(**config)
-        ok     = not conn.closed
+        url  = _get_url()
+        conn = psycopg.connect(url)
         conn.close()
-        return ok
+        return True
     except Exception:
         return False
